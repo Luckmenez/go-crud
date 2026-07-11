@@ -1,26 +1,30 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"user-crud/repository"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type User struct {
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
-    Biography string `json:"biography"`
+	Biography string `json:"biography"`
 }
 
 type CreateUserDTO struct {
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
-    Biography string `json:"biography"`
+	Biography string `json:"biography"`
 }
 
 type GetUserByIdDTO struct {
@@ -30,12 +34,12 @@ type GetUserByIdDTO struct {
 type UpdateUserByIdDTO struct {
 	FirstName *string `json:"first_name"`
 	LastName  *string `json:"last_name"`
-    Biography *string `json:"biography"`
+	Biography *string `json:"biography"`
 }
 
 type Response struct {
 	Error string `json:"error,omitempty"`
-	Data  any 	 `json:"data,omitempty"`
+	Data  any    `json:"data,omitempty"`
 }
 
 func SendJSON(w http.ResponseWriter, resp Response, status int) {
@@ -51,11 +55,11 @@ func SendJSON(w http.ResponseWriter, resp Response, status int) {
 	w.WriteHeader(status)
 
 	if _, err := w.Write(data); err != nil {
-		slog.Error("Erro ao escrever o JSON","error", err)
+		slog.Error("Erro ao escrever o JSON", "error", err)
 	}
 }
 
-func NewHandler(db map[string]User) http.Handler {
+func NewHandler(db repository.Repository) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.Logger)
@@ -71,85 +75,99 @@ func NewHandler(db map[string]User) http.Handler {
 	return r
 }
 
-func handleCreateUser(db map[string]User) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request){
+func handleCreateUser(db repository.Repository) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var body CreateUserDTO
 
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			SendJSON(w, Response{Error: "invalidBody"}, http.StatusUnprocessableEntity)
-			return 
+			return
 		}
 
-		id := uuid.New()
-
-		db[id.String()] = User{
+		db.CreateUser(context.Background(), repository.CreateUserParams{
 			FirstName: body.FirstName,
-			LastName: body.LastName,
+			LastName:  body.LastName,
 			Biography: body.Biography,
-		}
+		})
 	}
 }
 
-func handleGetUserById(db map[string] User) http.HandlerFunc{
-	return func(w http.ResponseWriter, r *http.Request){
+func handleGetUserById(db repository.Repository) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 		fmt.Println(id)
-		data, ok := db[id]
+		data, err := db.GetUserById(context.Background(), 1)
 
-		if !ok {
+		if errors.Is(err, pgx.ErrNoRows) {
+			SendJSON(w, Response{}, http.StatusNotFound)
+		}
+
+		if err != nil {
 			SendJSON(w, Response{Error: "User not found"}, http.StatusNotFound)
-			return 
+			return
 		}
 
 		SendJSON(w, Response{Data: data}, http.StatusOK)
 	}
 }
 
-func handleListUsers(db map[string]User) http.HandlerFunc {
+func handleListUsers(db repository.Repository) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		SendJSON(w, Response{Data: db}, http.StatusOK)
+		data, err := db.ListUsers(context.Background())
+		if err != nil {
+			SendJSON(
+				w,
+				Response{
+					Error: "Unexpected error on listing users",
+				},
+				http.StatusInternalServerError,
+			)
+		}
+		SendJSON(w, Response{Data: data}, http.StatusOK)
 	}
 }
 
-func updateUserById(db map[string]User) http.HandlerFunc {
-	return func(w http.ResponseWriter, r* http.Request) {
+func updateUserById(db repository.Repository) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
-
+		idInt, err := strconv.ParseInt(id, 10, 64)
 		var body UpdateUserByIdDTO
+
+		if err != nil {
+			SendJSON(w, Response{Error: "Invalid value"}, http.StatusBadRequest)
+		}
 
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			SendJSON(w, Response{Error: "invalid body"}, http.StatusUnprocessableEntity)
 		}
 
-		user, ok := db[id]
+		err = db.UpdateUserById(context.Background(), repository.UpdateUserByIdParams{
+			Id:        idInt,
+			FirstName: *body.FirstName,
+			LastName:  *body.LastName,
+			Biography: *body.Biography,
+		})
 
-		if !ok {
+		if errors.Is(err, pgx.ErrNoRows) {
 			SendJSON(w, Response{Error: "User not exists"}, http.StatusBadRequest)
 		}
 
-		if body.FirstName != nil {
-            user.FirstName = *body.FirstName
-        }
-
-        if body.LastName != nil {
-            user.LastName = *body.LastName
-        }
-
-        if body.Biography != nil {
-            user.Biography = *body.Biography
-        }
-
-        db[id] = user
-
-		SendJSON(w, Response{Data: user}, http.StatusOK)
+		SendJSON(w, Response{Data: ""}, http.StatusOK)
 
 	}
 }
 
-func deleteUserById(db map[string]User) http.HandlerFunc {
-	return func(w http.ResponseWriter, r* http.Request) {
+func deleteUserById(db repository.Repository) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
-		delete(db, id)
+		idInt, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			SendJSON(w, Response{Error: "Invalid value"}, http.StatusBadRequest)
+		}
+		err = db.DeleteUserById(context.Background(), idInt)
+		if err != nil {
+			SendJSON(w, Response{Error: "User not found"}, http.StatusNotFound)
+		}
 		SendJSON(w, Response{Data: "User deleted"}, http.StatusOK)
 	}
 }
